@@ -10,8 +10,17 @@ import { TextGeometry } from 'three/addons/geometries/TextGeometry.js';
 
 let initialized = false;
 
-export function initExperience() {
-  if (initialized) return () => {};
+export function initExperience(options = {}) {
+  const { onSelectCandidate, onSelectBallotBox, onVoteComplete } = options;
+  const emitSelectCandidate = (id) => {
+    onSelectCandidate?.(id);
+    // backwards compatibility with earlier callback name
+    onSelectBallotBox?.(id);
+  };
+
+  if (initialized) {
+    return { dispose: () => {}, vote: async () => {} };
+  }
   initialized = true;
 
   // VARIABLES
@@ -27,10 +36,14 @@ export function initExperience() {
   const loaderWrapper = document.getElementById('loader-wrapper');
   let loadedRoomScene = null;
   let videoEl = null;
+  let candidateCards = [];
+  let hoveredCandidateId = null;
+  let voteTarget = null;
+  let voteInFlight = false;
 
   if (!canvas) {
     initialized = false;
-    return () => {};
+    return { dispose: () => {}, vote: async () => {} };
   }
 
   const clipNames = [
@@ -178,8 +191,346 @@ export function initExperience() {
     if (mixer) {
       mixer.update(clock.getDelta());
     }
+
+    const t = clock.getElapsedTime();
+    candidateCards.forEach((card, i) => {
+      const base = card.userData._basePos;
+      if (!base) return;
+      // Stick to wall: keep orientation fixed; only subtle vertical shimmer
+      if (card.userData._baseQuat) {
+        card.quaternion.copy(card.userData._baseQuat);
+      }
+      card.position.y = base.y + Math.sin(t * 1.1 + i * 0.8) * 0.004;
+    });
+
     renderer.render(scene, camera);
     // stats.update();
+  }
+
+  function getCandidateIdFromObject(obj) {
+    let cur = obj;
+    while (cur) {
+      if (cur.userData?.candidateId) return cur.userData.candidateId;
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  function createCandidateCardTexture({ name, subtitle, colorHex }) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 768;
+    canvas.height = 1024;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    const drawRoundRect = (x, y, w, h, r) => {
+      const radius = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + radius, y);
+      ctx.arcTo(x + w, y, x + w, y + h, radius);
+      ctx.arcTo(x + w, y + h, x, y + h, radius);
+      ctx.arcTo(x, y + h, x, y, radius);
+      ctx.arcTo(x, y, x + w, y, radius);
+      ctx.closePath();
+    };
+
+    // background
+    ctx.fillStyle = 'rgba(0,0,0,0)';
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // hologram gradient
+    const g = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+    g.addColorStop(0, 'rgba(0, 255, 255, 0.18)');
+    g.addColorStop(0.5, 'rgba(0, 160, 255, 0.10)');
+    g.addColorStop(1, 'rgba(140, 0, 255, 0.14)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // frame
+    ctx.strokeStyle = `rgba(${(colorHex >> 16) & 255}, ${(colorHex >> 8) & 255}, ${
+      colorHex & 255
+    }, 0.85)`;
+    ctx.lineWidth = 12;
+    ctx.strokeRect(30, 30, canvas.width - 60, canvas.height - 60);
+
+    // "portrait" placeholder
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    drawRoundRect(110, 140, canvas.width - 220, 420, 28);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.15)';
+    ctx.beginPath();
+    ctx.arc(canvas.width / 2, 300, 90, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.10)';
+    drawRoundRect(canvas.width / 2 - 150, 395, 300, 155, 80);
+    ctx.fill();
+
+    // name
+    ctx.fillStyle = 'rgba(255,255,255,0.92)';
+    ctx.font = '700 68px Poppins, system-ui, -apple-system, Segoe UI, Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText(name, canvas.width / 2, 650);
+
+    // subtitle
+    ctx.fillStyle = 'rgba(255,255,255,0.78)';
+    ctx.font = '500 34px Poppins, system-ui, -apple-system, Segoe UI, Arial';
+    ctx.fillText(subtitle, canvas.width / 2, 712);
+
+    // scanlines
+    ctx.globalAlpha = 0.08;
+    ctx.fillStyle = '#ffffff';
+    for (let y = 0; y < canvas.height; y += 6) {
+      ctx.fillRect(0, y, canvas.width, 1);
+    }
+    ctx.globalAlpha = 1;
+
+    const texture = new THREE.CanvasTexture(canvas);
+    if ('colorSpace' in texture && THREE.SRGBColorSpace) {
+      texture.colorSpace = THREE.SRGBColorSpace;
+    }
+    texture.anisotropy = 4;
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  function createCandidateCard({ id, name, subtitle, color, position }) {
+    const group = new THREE.Group();
+    group.name = 'candidateCard';
+    group.userData.candidateId = id;
+    group.position.copy(position);
+
+    // background glow
+    const glowGeo = new THREE.PlaneGeometry(0.52, 0.74);
+    const glowMat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.07,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const glow = new THREE.Mesh(glowGeo, glowMat);
+    glow.position.z = -0.002;
+    glow.userData.candidateId = id;
+    group.add(glow);
+
+    // main hologram card
+    const tex = createCandidateCardTexture({ name, subtitle, colorHex: color });
+    const cardGeo = new THREE.PlaneGeometry(0.44, 0.62);
+    const cardMat = new THREE.MeshStandardMaterial({
+      map: tex ?? null,
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.72,
+      emissive: new THREE.Color(color),
+      emissiveIntensity: 0.06,
+      roughness: 0.15,
+      metalness: 0.0,
+      blending: THREE.NormalBlending,
+      depthWrite: true,
+      alphaTest: 0.02,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+      side: THREE.DoubleSide,
+    });
+    const card = new THREE.Mesh(cardGeo, cardMat);
+    card.castShadow = false;
+    card.receiveShadow = false;
+    card.userData.candidateId = id;
+    group.add(card);
+
+    // thin frame
+    const frameGeo = new THREE.PlaneGeometry(0.46, 0.64);
+    const frameMat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.18,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const frame = new THREE.Mesh(frameGeo, frameMat);
+    frame.position.z = 0.0015;
+    frame.userData.candidateId = id;
+    group.add(frame);
+
+    group.userData._glow = glow;
+    group.userData._card = card;
+    group.userData._frame = frame;
+    group.userData._color = color;
+    group.userData._name = name;
+    group.userData._subtitle = subtitle;
+    return group;
+  }
+
+  function createCandidateCards(anchorWorldPos) {
+    const base = anchorWorldPos?.clone?.() ?? new THREE.Vector3(0.3, 0.8, 0.2);
+
+    // Stick to wall near the intro text and align as a horizontal row on the wall.
+    // Wall is at x ~= -0.27, facing +X (same orientation as the wall text).
+    const wallX = titleText?.position?.x ?? -0.27;
+    const zCenter = titleText?.position?.z ?? 0.5;
+    const yRow = (titleText?.position?.y ?? 0.55) - 0.34;
+    const xOffset = 0.03; // slightly closer to camera but still "on wall"
+    const zSpacing = 0.56;
+
+    const positions = {
+      a: new THREE.Vector3(wallX + xOffset, yRow, zCenter + zSpacing),
+      b: new THREE.Vector3(wallX + xOffset, yRow, zCenter),
+      c: new THREE.Vector3(wallX + xOffset, yRow, zCenter - zSpacing),
+    };
+
+    const defs = [
+      {
+        id: 'candidate-1',
+        name: 'Ứng viên A',
+        subtitle: 'Minh bạch • Chuyển đổi số',
+        color: 0xff0000,
+        position: positions.a,
+      },
+      {
+        id: 'candidate-2',
+        name: 'Ứng viên B',
+        subtitle: 'An sinh • Giáo dục',
+        color: 0x00ff00,
+        position: positions.b,
+      },
+      {
+        id: 'candidate-3',
+        name: 'Ứng viên C',
+        subtitle: 'Hạ tầng • Kinh tế địa phương',
+        color: 0x0000ff,
+        position: positions.c,
+      },
+    ];
+
+    candidateCards = defs.map((d) => {
+      const card = createCandidateCard(d);
+      card.userData._basePos = card.position.clone();
+      card.rotation.set(0, Math.PI * 0.5, 0);
+      card.userData._baseQuat = card.quaternion.clone();
+      return card;
+    });
+    candidateCards.forEach((c) => scene.add(c));
+
+    // Invisible vote destination (no cube in scene)
+    voteTarget = new THREE.Vector3(wallX + 0.28, yRow + 0.10, zCenter);
+  }
+
+  function hideDeskAndClutter(roomScene, anchorWorldPos) {
+    if (!roomScene) return;
+    const anchor = anchorWorldPos?.clone?.() ?? new THREE.Vector3(0.3, 0.8, 0.2);
+    const keepName = (name) => /wall|floor|ceiling|window|door/i.test(name);
+    const hideByName = (name) =>
+      /desk|table|chair|book|switch|cpu|stand|monitor|keyboard|mouse|lamp|plant/i.test(
+        name
+      );
+
+    const tmp = new THREE.Vector3();
+    roomScene.traverse((obj) => {
+      if (!obj.isMesh) return;
+      const name = obj.name ?? '';
+      if (keepName(name)) return;
+
+      obj.getWorldPosition(tmp);
+      const nearAnchor = tmp.distanceTo(anchor) < 0.7 && tmp.y < anchor.y + 0.35;
+      if (nearAnchor || hideByName(name)) {
+        obj.visible = false;
+      }
+    });
+  }
+
+  async function vote(candidateId) {
+    if (voteInFlight) return;
+    const target = candidateCards.find((c) => c.userData.candidateId === candidateId);
+    if (!target) return;
+    voteInFlight = true;
+
+    const start = new THREE.Vector3();
+    const end = new THREE.Vector3();
+    target.getWorldPosition(start);
+    if (titleText) {
+      titleText.getWorldPosition(end);
+      end.add(new THREE.Vector3(0.02, 0.02, 0.02));
+    } else if (voteTarget) {
+      end.copy(voteTarget);
+    } else {
+      end.copy(start).add(new THREE.Vector3(0.4, 0.25, 0));
+    }
+    start.add(new THREE.Vector3(0, 0.06, 0.03));
+
+    const color = target.userData._color ?? 0x00ffff;
+
+    const orb = new THREE.Mesh(
+      new THREE.SphereGeometry(0.018, 16, 16),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    orb.position.copy(start);
+    scene.add(orb);
+
+    const lineMat = new THREE.LineBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.65,
+      blending: THREE.AdditiveBlending,
+    });
+    const lineGeo = new THREE.BufferGeometry().setFromPoints([start, start]);
+    const line = new THREE.Line(lineGeo, lineMat);
+    scene.add(line);
+
+    const p = { t: 0 };
+    const tl = gsap.timeline({
+      onComplete: () => {
+        scene.remove(orb);
+        scene.remove(line);
+        orb.geometry.dispose();
+        orb.material.dispose();
+        line.geometry.dispose();
+        line.material.dispose();
+
+        // small arrival flash (invisible destination)
+        const flash = new THREE.PointLight(color, 1.2, 0.7);
+        flash.position.copy(end);
+        scene.add(flash);
+        gsap.to(flash, {
+          intensity: 0,
+          duration: 0.35,
+          ease: 'power2.out',
+          onComplete: () => scene.remove(flash),
+        });
+
+        voteInFlight = false;
+        onVoteComplete?.(candidateId);
+      },
+    });
+
+    tl.to(target.scale, { x: 1.04, y: 1.04, z: 1.04, duration: 0.12 }, 0).to(
+      target.scale,
+      { x: 1, y: 1, z: 1, duration: 0.18 },
+      0.12
+    );
+
+    tl.to(p, {
+      t: 1,
+      duration: 0.9,
+      ease: 'power2.inOut',
+      onUpdate: () => {
+        const pos = start.clone().lerp(end, p.t);
+        const arc = Math.sin(p.t * Math.PI) * 0.16;
+        pos.y += arc;
+        orb.position.copy(pos);
+        line.geometry.setFromPoints([start, pos]);
+      },
+    }, 0);
+
+    return new Promise((resolve) => tl.eventCallback('onComplete', resolve));
   }
 
   function loadIntroText() {
@@ -189,35 +540,35 @@ export function initExperience() {
         new THREE.MeshPhongMaterial({ color: 0x171f27, flatShading: true }),
         new THREE.MeshPhongMaterial({ color: 0xffffff }),
       ];
-      const titleGeo = new TextGeometry('SUSHIL THAPA', {
+      const titleGeo = new TextGeometry('Voting for the best candidate', {
         font,
         size: 0.08,
         height: 0.01,
       });
       titleText = new THREE.Mesh(titleGeo, textMaterials);
       titleText.rotation.y = Math.PI * 0.5;
-      titleText.position.set(-0.27, 0.55, 0.5);
+      titleText.position.set(-0.27, 0.7, 1.3);
       scene.add(titleText);
     });
 
-    loader.load('fonts/helvatica.json', function (font) {
-      const textMaterials = [
-        new THREE.MeshPhongMaterial({ color: 0x171f27, flatShading: true }),
-        new THREE.MeshPhongMaterial({ color: 0xffffff }),
-      ];
-      const subTitleGeo = new TextGeometry(
-        'Web Designer / Developer / Content Creator',
-        {
-          font,
-          size: 0.018,
-          height: 0,
-        }
-      );
-      subtitleText = new THREE.Mesh(subTitleGeo, textMaterials);
-      subtitleText.rotation.y = Math.PI * 0.5;
-      subtitleText.position.set(-0.255, 0.5, 0.5);
-      scene.add(subtitleText);
-    });
+    // loader.load('fonts/helvatica.json', function (font) {
+    //   const textMaterials = [
+    //     new THREE.MeshPhongMaterial({ color: 0x171f27, flatShading: true }),
+    //     new THREE.MeshPhongMaterial({ color: 0xffffff }),
+    //   ];
+    //   const subTitleGeo = new TextGeometry(
+    //     'Web Designer / Developer / Content Creator',
+    //     {
+    //       font,
+    //       size: 0.018,
+    //       height: 0,
+    //     }
+    //   );
+    //   subtitleText = new THREE.Mesh(subTitleGeo, textMaterials);
+    //   subtitleText.rotation.y = Math.PI * 0.5;
+    //   subtitleText.position.set(-0.255, 0.5, 0.5);
+    //   scene.add(subtitleText);
+    // });
   }
 
   function switchTheme(themeType) {
@@ -476,6 +827,72 @@ export function initExperience() {
   const mousePosition = new THREE.Vector2();
   const raycaster = new THREE.Raycaster();
 
+  const setHoveredCandidate = (nextId) => {
+    if (hoveredCandidateId === nextId) return;
+
+    const prevId = hoveredCandidateId;
+    hoveredCandidateId = nextId;
+
+    const setState = (id, hovered) => {
+      if (!id) return;
+      const card = candidateCards.find((c) => c.userData.candidateId === id);
+      if (!card) return;
+      const glow = card.userData._glow;
+      const main = card.userData._card;
+      const frame = card.userData._frame;
+
+      gsap.to(card.scale, {
+        x: hovered ? 1.06 : 1,
+        y: hovered ? 1.06 : 1,
+        z: hovered ? 1.06 : 1,
+        duration: 0.18,
+        ease: 'power2.out',
+      });
+
+      if (glow?.material) {
+        gsap.to(glow.material, {
+          opacity: hovered ? 0.16 : 0.07,
+          duration: 0.18,
+          ease: 'power2.out',
+        });
+      }
+      if (frame?.material) {
+        gsap.to(frame.material, {
+          opacity: hovered ? 0.26 : 0.18,
+          duration: 0.18,
+          ease: 'power2.out',
+        });
+      }
+      if (main?.material) {
+        gsap.to(main.material, {
+          opacity: hovered ? 0.82 : 0.72,
+          emissiveIntensity: hovered ? 0.18 : 0.06,
+          duration: 0.18,
+          ease: 'power2.out',
+        });
+      }
+    };
+
+    setState(prevId, false);
+    setState(nextId, true);
+    canvas.style.cursor = nextId ? 'pointer' : '';
+  };
+
+  const onPointerMove = (e) => {
+    mousePosition.x = (e.clientX / window.innerWidth) * 2 - 1;
+    mousePosition.y = -(e.clientY / window.innerHeight) * 2 + 1;
+    raycaster.setFromCamera(mousePosition, camera);
+
+    if (candidateCards.length === 0) {
+      setHoveredCandidate(null);
+      return;
+    }
+
+    const intersects = raycaster.intersectObjects(candidateCards, true);
+    const id = intersects.length ? getCandidateIdFromObject(intersects[0].object) : null;
+    setHoveredCandidate(id);
+  };
+
   const onWindowClick = (e) => {
     const newTheme = theme === 'light' ? 'dark' : 'light';
 
@@ -494,6 +911,12 @@ export function initExperience() {
     raycaster.setFromCamera(mousePosition, camera);
     const intersects = raycaster.intersectObjects(scene.children, true);
     intersects.forEach((intersect) => {
+      const candidateId = getCandidateIdFromObject(intersect.object);
+      if (candidateId) {
+        emitSelectCandidate(candidateId);
+        return;
+      }
+
       if (intersect.object.name === 'project') {
         intersect.object.userData.url && window.open(intersect.object.userData.url);
       }
@@ -630,6 +1053,7 @@ export function initExperience() {
   document.getElementById('close-btn')?.addEventListener('click', onCloseBtnClick);
   document.getElementById('contact-btn')?.addEventListener('click', onContactBtnClick);
   document.addEventListener('mouseup', onDocumentMouseUp);
+  window.addEventListener('pointermove', onPointerMove);
   window.addEventListener('click', onWindowClick);
   window.addEventListener('resize', onResize);
 
@@ -748,7 +1172,17 @@ export function initExperience() {
 
       loadIntroText();
 
-      projectsMenuInitAndListener();
+      // Remove desk + clutter and replace with ballot boxes
+      const anchor = new THREE.Vector3();
+      const bookObj = room.scene.getObjectByName('Book');
+      if (bookObj) bookObj.getWorldPosition(anchor);
+      else anchor.set(0.35, 0.78, 0.22);
+
+      hideDeskAndClutter(room.scene, anchor);
+      createCandidateCards(anchor);
+
+      // Keep these features available if needed
+      // projectsMenuInitAndListener();
       initResponsive(room.scene);
     },
     undefined,
@@ -757,12 +1191,13 @@ export function initExperience() {
     }
   );
 
-  return () => {
+  const dispose = () => {
     initialized = false;
 
     if (rafId != null) cancelAnimationFrame(rafId);
 
     window.removeEventListener('resize', onResize);
+    window.removeEventListener('pointermove', onPointerMove);
     window.removeEventListener('click', onWindowClick);
     document.removeEventListener('mouseup', onDocumentMouseUp);
     document.getElementById('logo')?.removeEventListener('click', onLogoClick);
@@ -807,6 +1242,20 @@ export function initExperience() {
         else mat?.dispose?.();
       });
     }
+
+    candidateCards.forEach((c) => {
+      scene.remove(c);
+      c.traverse?.((obj) => {
+        if (obj.geometry?.dispose) obj.geometry.dispose();
+        const mat = obj.material;
+        if (Array.isArray(mat)) mat.forEach((m) => m?.dispose?.());
+        else mat?.dispose?.();
+      });
+    });
+    candidateCards = [];
+    voteTarget = null;
   };
+
+  return { dispose, vote };
 }
 
