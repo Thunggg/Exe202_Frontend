@@ -253,16 +253,9 @@ export function initExperience(options = {}) {
     ctx.lineWidth = 12;
     ctx.strokeRect(30, 30, canvas.width - 60, canvas.height - 60);
 
-    // "portrait" placeholder
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    // portrait area background (image is rendered on a separate plane)
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
     drawRoundRect(110, 140, canvas.width - 220, 420, 28);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.15)';
-    ctx.beginPath();
-    ctx.arc(canvas.width / 2, 300, 90, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.10)';
-    drawRoundRect(canvas.width / 2 - 150, 395, 300, 155, 80);
     ctx.fill();
 
     // name
@@ -293,11 +286,56 @@ export function initExperience(options = {}) {
     return texture;
   }
 
-  function createCandidateCard({ id, name, subtitle, color, position }) {
+  function createNameTagTexture({ name, colorHex }) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 768;
+    canvas.height = 200;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    // background
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = 'rgba(0,0,0,0.42)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // accent line
+    ctx.fillStyle = `rgba(${(colorHex >> 16) & 255}, ${(colorHex >> 8) & 255}, ${
+      colorHex & 255
+    }, 0.95)`;
+    ctx.fillRect(0, 0, canvas.width, 10);
+
+    // text
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.font = '700 72px Poppins, system-ui, -apple-system, Segoe UI, Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(name, canvas.width / 2, canvas.height / 2 + 8);
+
+    const texture = new THREE.CanvasTexture(canvas);
+    if ('colorSpace' in texture && THREE.SRGBColorSpace) {
+      texture.colorSpace = THREE.SRGBColorSpace;
+    }
+    texture.anisotropy = 4;
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  const textureLoader = new THREE.TextureLoader();
+
+  function createCandidateCard({ id, name, subtitle, color, image, position }) {
     const group = new THREE.Group();
     group.name = 'candidateCard';
     group.userData.candidateId = id;
     group.position.copy(position);
+
+    // theme-able base style (will be overridden in dark theme)
+    group.userData._baseStyle = {
+      glowOpacity: 0.07,
+      frameOpacity: 0.18,
+      cardOpacity: 0.72,
+      emissiveIntensity: 0.06,
+      portraitOpacity: 0.9,
+    };
 
     // background glow
     const glowGeo = new THREE.PlaneGeometry(0.52, 0.74);
@@ -311,19 +349,97 @@ export function initExperience(options = {}) {
     });
     const glow = new THREE.Mesh(glowGeo, glowMat);
     glow.position.z = -0.002;
+    glow.renderOrder = 0;
     glow.userData.candidateId = id;
     group.add(glow);
+
+    // portrait plane (uses local image)
+    if (image) {
+      const portraitTex = textureLoader.load(
+        image,
+        (tex) => {
+          // object-fit: cover inside square portrait frame (crop without distortion)
+          const img = tex.image;
+          if (!img?.width || !img?.height) return;
+
+          const frameAspect = 1; // portrait plane is square
+          const imgAspect = img.width / img.height;
+
+          let repeatX = 1;
+          let repeatY = 1;
+          let offsetX = 0;
+          let offsetY = 0;
+
+          if (imgAspect > frameAspect) {
+            // image is wider -> crop left/right
+            repeatX = frameAspect / imgAspect;
+            offsetX = (1 - repeatX) / 2;
+          } else if (imgAspect < frameAspect) {
+            // image is taller -> crop top/bottom
+            repeatY = imgAspect / frameAspect;
+            offsetY = (1 - repeatY) / 2;
+          }
+
+          tex.repeat.set(repeatX, repeatY);
+          tex.offset.set(offsetX, offsetY);
+          tex.needsUpdate = true;
+
+          const cropped = repeatX < 0.999 || repeatY < 0.999;
+          if (cropped && !group.userData._nameTag) {
+            const tagTex = createNameTagTexture({ name, colorHex: color });
+            if (tagTex) {
+              const tagGeo = new THREE.PlaneGeometry(0.34, 0.07);
+              const tagMat = new THREE.MeshBasicMaterial({
+                map: tagTex,
+                transparent: true,
+                opacity: 0.92,
+                depthWrite: false,
+                depthTest: false,
+              });
+              const tag = new THREE.Mesh(tagGeo, tagMat);
+              tag.position.set(0, -0.04, 0.0016);
+              tag.renderOrder = 4;
+              tag.userData.candidateId = id;
+              group.add(tag);
+              group.userData._nameTag = tag;
+            }
+          }
+        }
+      );
+      if ('colorSpace' in portraitTex && THREE.SRGBColorSpace) {
+        portraitTex.colorSpace = THREE.SRGBColorSpace;
+      }
+      portraitTex.anisotropy = 4;
+
+      const portraitGeo = new THREE.PlaneGeometry(0.30, 0.24);
+      const portraitMat = new THREE.MeshBasicMaterial({
+        map: portraitTex,
+        transparent: true,
+        opacity: group.userData._baseStyle.portraitOpacity,
+        depthWrite: false,
+        depthTest: false,
+      });
+      const portrait = new THREE.Mesh(portraitGeo, portraitMat);
+      // Put portrait in front of card plane
+      portrait.position.set(0, 0.15, 0.002);
+      portrait.renderOrder = 2;
+      portrait.userData.candidateId = id;
+      group.add(portrait);
+      group.userData._portrait = portrait;
+    }
 
     // main hologram card
     const tex = createCandidateCardTexture({ name, subtitle, colorHex: color });
     const cardGeo = new THREE.PlaneGeometry(0.44, 0.62);
     const cardMat = new THREE.MeshStandardMaterial({
       map: tex ?? null,
+        emissiveMap: tex ?? null,
+
       color: 0xffffff,
       transparent: true,
-      opacity: 0.72,
+      opacity: group.userData._baseStyle.cardOpacity,
       emissive: new THREE.Color(color),
-      emissiveIntensity: 0.06,
+      emissiveIntensity: group.userData._baseStyle.emissiveIntensity,
       roughness: 0.15,
       metalness: 0.0,
       blending: THREE.NormalBlending,
@@ -337,6 +453,7 @@ export function initExperience(options = {}) {
     const card = new THREE.Mesh(cardGeo, cardMat);
     card.castShadow = false;
     card.receiveShadow = false;
+    card.renderOrder = 1;
     card.userData.candidateId = id;
     group.add(card);
 
@@ -345,13 +462,14 @@ export function initExperience(options = {}) {
     const frameMat = new THREE.MeshBasicMaterial({
       color,
       transparent: true,
-      opacity: 0.18,
+      opacity: group.userData._baseStyle.frameOpacity,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
     const frame = new THREE.Mesh(frameGeo, frameMat);
     frame.position.z = 0.0015;
+    frame.renderOrder = 3;
     frame.userData.candidateId = id;
     group.add(frame);
 
@@ -387,6 +505,7 @@ export function initExperience(options = {}) {
         name: 'Ứng viên A',
         subtitle: 'Minh bạch • Chuyển đổi số',
         color: 0xff0000,
+        image: 'images/candidate-1.jpg',
         position: positions.a,
       },
       {
@@ -394,13 +513,15 @@ export function initExperience(options = {}) {
         name: 'Ứng viên B',
         subtitle: 'An sinh • Giáo dục',
         color: 0x00ff00,
+        image: 'images/candidate-1.jpg',
         position: positions.b,
       },
       {
         id: 'candidate-3',
         name: 'Ứng viên C',
         subtitle: 'Hạ tầng • Kinh tế địa phương',
-        color: 0x0000ff,
+        color: 0x0066ff, // blue
+        image: 'images/candidate-1.jpg',
         position: positions.c,
       },
     ];
@@ -422,16 +543,16 @@ export function initExperience(options = {}) {
     if (!roomScene) return;
     const anchor = anchorWorldPos?.clone?.() ?? new THREE.Vector3(0.3, 0.8, 0.2);
     const keepName = (name) => /wall|floor|ceiling|window|door/i.test(name);
+    const keepInteractive = (name) => /switchboard|switch/i.test(name);
     const hideByName = (name) =>
-      /desk|table|chair|book|switch|cpu|stand|monitor|keyboard|mouse|lamp|plant/i.test(
-        name
-      );
+      /desk|table|chair|book|cpu|stand|monitor|keyboard|mouse|lamp|plant/i.test(name);
 
     const tmp = new THREE.Vector3();
     roomScene.traverse((obj) => {
       if (!obj.isMesh) return;
       const name = obj.name ?? '';
       if (keepName(name)) return;
+      if (keepInteractive(name)) return;
 
       obj.getWorldPosition(tmp);
       const nearAnchor = tmp.distanceTo(anchor) < 0.7 && tmp.y < anchor.y + 0.35;
@@ -536,10 +657,9 @@ export function initExperience(options = {}) {
   function loadIntroText() {
     const loader = new FontLoader();
     loader.load('fonts/unione.json', function (font) {
-      const textMaterials = [
-        new THREE.MeshPhongMaterial({ color: 0x171f27, flatShading: true }),
-        new THREE.MeshPhongMaterial({ color: 0xffffff }),
-      ];
+      // Use MeshBasicMaterial so text isn't affected by lights.
+      const textMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      const textMaterials = [textMat, textMat];
       const titleGeo = new TextGeometry('Voting for the best candidate', {
         font,
         size: 0.08,
@@ -572,12 +692,55 @@ export function initExperience(options = {}) {
   }
 
   function switchTheme(themeType) {
-    if (!lightSwitch || !titleText || !subtitleText) return;
+    if (!lightSwitch) return;
+
+    const applyCardTheme = (isDark) => {
+      candidateCards.forEach((cardGroup) => {
+        const base = cardGroup.userData._baseStyle;
+        if (!base) return;
+
+        const glow = cardGroup.userData._glow;
+        const frame = cardGroup.userData._frame;
+        const main = cardGroup.userData._card;
+        const portrait = cardGroup.userData._portrait;
+
+        const target = isDark
+          ? {
+              glowOpacity: 0.14,
+              frameOpacity: 0.26,
+              cardOpacity: 0.82,
+              emissiveIntensity: 1.5,
+              portraitOpacity: 0.95,
+            }
+          : {
+              glowOpacity: 0.07,
+              frameOpacity: 0.18,
+              cardOpacity: 0.72,
+              emissiveIntensity: 0.06,
+              portraitOpacity: 0.9,
+            };
+
+        base.glowOpacity = target.glowOpacity;
+        base.frameOpacity = target.frameOpacity;
+        base.cardOpacity = target.cardOpacity;
+        base.emissiveIntensity = target.emissiveIntensity;
+        base.portraitOpacity = target.portraitOpacity;
+
+        if (glow?.material) glow.material.opacity = base.glowOpacity;
+        if (frame?.material) frame.material.opacity = base.frameOpacity;
+        if (main?.material) {
+          main.material.opacity = base.cardOpacity;
+          main.material.emissiveIntensity = base.emissiveIntensity;
+        }
+        if (portrait?.material) portrait.material.opacity = base.portraitOpacity;
+      });
+    };
 
     if (themeType === 'dark') {
       lightSwitch.rotation.z = Math.PI / 7;
       document.body.classList.remove('light-theme');
       document.body.classList.add('dark-theme');
+      applyCardTheme(true);
 
       // main lights
       gsap.to(roomLight.color, {
@@ -602,32 +765,6 @@ export function initExperience(options = {}) {
         distance: 0.07,
       });
 
-      // text color
-      gsap.to(titleText.material[0].color, {
-        r: 8,
-        g: 8,
-        b: 8,
-        duration: 0,
-      });
-      gsap.to(titleText.material[1].color, {
-        r: 5,
-        g: 5,
-        b: 5,
-        duration: 0,
-      });
-      gsap.to(subtitleText.material[0].color, {
-        r: 8,
-        g: 8,
-        b: 8,
-        duration: 0,
-      });
-      gsap.to(subtitleText.material[1].color, {
-        r: 5,
-        g: 5,
-        b: 5,
-        duration: 0,
-      });
-
       // text light
       gsap.to(pointLight1, { intensity: 0.6 });
       gsap.to(pointLight2, { intensity: 0.6 });
@@ -637,6 +774,7 @@ export function initExperience(options = {}) {
       lightSwitch.rotation.z = 0;
       document.body.classList.remove('dark-theme');
       document.body.classList.add('light-theme');
+      applyCardTheme(false);
 
       // main light
       gsap.to(roomLight.color, {
@@ -659,32 +797,6 @@ export function initExperience(options = {}) {
       // fan light
       gsap.to(fanLight5, {
         distance: 0.05,
-      });
-
-      // text color
-      gsap.to(titleText.material[0].color, {
-        r: 0.09019607843137255,
-        g: 0.12156862745098039,
-        b: 0.15294117647058825,
-        duration: 0,
-      });
-      gsap.to(titleText.material[1].color, {
-        r: 1,
-        g: 1,
-        b: 1,
-        duration: 0,
-      });
-      gsap.to(subtitleText.material[0].color, {
-        r: 0.09019607843137255,
-        g: 0.12156862745098039,
-        b: 0.15294117647058825,
-        duration: 0,
-      });
-      gsap.to(subtitleText.material[1].color, {
-        r: 1,
-        g: 1,
-        b: 1,
-        duration: 0,
       });
 
       // text light
@@ -840,6 +952,12 @@ export function initExperience(options = {}) {
       const glow = card.userData._glow;
       const main = card.userData._card;
       const frame = card.userData._frame;
+      const base = card.userData._baseStyle ?? {
+        glowOpacity: 0.07,
+        frameOpacity: 0.18,
+        cardOpacity: 0.72,
+        emissiveIntensity: 0.06,
+      };
 
       gsap.to(card.scale, {
         x: hovered ? 1.06 : 1,
@@ -851,22 +969,24 @@ export function initExperience(options = {}) {
 
       if (glow?.material) {
         gsap.to(glow.material, {
-          opacity: hovered ? 0.16 : 0.07,
+          opacity: hovered ? Math.min(0.35, base.glowOpacity * 1.8) : base.glowOpacity,
           duration: 0.18,
           ease: 'power2.out',
         });
       }
       if (frame?.material) {
         gsap.to(frame.material, {
-          opacity: hovered ? 0.26 : 0.18,
+          opacity: hovered ? Math.min(0.45, base.frameOpacity * 1.35) : base.frameOpacity,
           duration: 0.18,
           ease: 'power2.out',
         });
       }
       if (main?.material) {
         gsap.to(main.material, {
-          opacity: hovered ? 0.82 : 0.72,
-          emissiveIntensity: hovered ? 0.18 : 0.06,
+          opacity: hovered ? Math.min(0.92, base.cardOpacity + 0.08) : base.cardOpacity,
+          emissiveIntensity: hovered
+            ? Math.min(0.28, base.emissiveIntensity * 2.0)
+            : base.emissiveIntensity,
           duration: 0.18,
           ease: 'power2.out',
         });
