@@ -39,6 +39,18 @@ export function initExperience(options = {}) {
   let candidateCards = [];
   let hoveredCandidateId = null;
   let voteTarget = null;
+  let ballotBoxGroup = null;
+  let ballotBoxGlassMat = null;
+  let ballotBoxFrameMat = null;
+  let ballotBoxSlotTarget = null;
+  let ballotBoxDropTarget = null;
+  let ballotBoxBallotsGroup = null;
+  let ballotBoxSpotLight = null;
+  let ballotBoxHovered = false;
+  let ballotBoxSize = 0.4;
+  let roomFloorY = 0;
+  let candidateWallX = null;
+  let candidateCenterZ = null;
   let voteInFlight = false;
 
   if (!canvas) {
@@ -322,6 +334,170 @@ export function initExperience(options = {}) {
 
   const textureLoader = new THREE.TextureLoader();
 
+  // Ballot box (glass cube + slot + floating ballots)
+  function createBallotBox(sceneArg) {
+    const group = new THREE.Group();
+    group.name = 'ballotBoxGroup';
+
+    // Scale roughly 0.4 x 0.4 x 0.4
+    const size = ballotBoxSize;
+    const innerSize = size * 0.88;
+
+    // Placement: in front of candidates, centered between them, sitting on floor.
+    // (computed from wall/title/candidates; no fixed coords)
+    const wallX = candidateWallX ?? titleText?.position?.x ?? -0.27;
+    const zCenter = candidateCenterZ ?? titleText?.position?.z ?? 0.5;
+    group.position.set(wallX + 0.35, roomFloorY + size / 2, zCenter);
+
+    // Glass box
+    const glassGeo = new THREE.BoxGeometry(size, size, size);
+    ballotBoxGlassMat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff,
+      roughness: 0.1,
+      metalness: 0,
+      transmission: 1,
+      thickness: 0.5,
+      ior: 1.45,
+      transparent: true,
+      opacity: 0.22,
+      emissive: new THREE.Color(0x67e8f9),
+      emissiveIntensity: 0.06,
+      depthWrite: false,
+    });
+    const glass = new THREE.Mesh(glassGeo, ballotBoxGlassMat);
+    glass.castShadow = false;
+    glass.receiveShadow = true;
+    group.add(glass);
+
+    // Lid
+    const lidGeo = new THREE.BoxGeometry(size * 1.02, size * 0.08, size * 1.02);
+    const lidMat = new THREE.MeshStandardMaterial({
+      color: 0x111827,
+      roughness: 0.6,
+      metalness: 0.15,
+      emissive: new THREE.Color(0x000000),
+      emissiveIntensity: 0,
+    });
+    const lid = new THREE.Mesh(lidGeo, lidMat);
+    lid.position.y = size / 2 + (size * 0.08) / 2;
+    lid.castShadow = true;
+    lid.receiveShadow = true;
+    group.add(lid);
+
+    // Slot opening (visual)
+    const slotGeo = new THREE.BoxGeometry(size * 0.35, size * 0.01, size * 0.08);
+    const slotMat = new THREE.MeshBasicMaterial({
+      color: 0x000000,
+      transparent: true,
+      opacity: 0.6,
+      depthWrite: false,
+    });
+    const slot = new THREE.Mesh(slotGeo, slotMat);
+    slot.position.set(0, size / 2 + size * 0.04 + 0.002, size * 0.08);
+    group.add(slot);
+
+    // Slot target (invisible, for animation)
+    // We'll compute slot/drop WORLD positions using localToWorld during animation.
+    ballotBoxSlotTarget = null;
+    ballotBoxDropTarget = null;
+
+    // Frame glow (wireframe holographic)
+    const frameGeo = new THREE.BoxGeometry(size * 1.01, size * 1.01, size * 1.01);
+    ballotBoxFrameMat = new THREE.MeshBasicMaterial({
+      color: 0x67e8f9,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.22,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const frame = new THREE.Mesh(frameGeo, ballotBoxFrameMat);
+    group.add(frame);
+
+    // Floating ballots inside
+    ballotBoxBallotsGroup = new THREE.Group();
+    ballotBoxBallotsGroup.name = 'ballotBoxBallots';
+    group.add(ballotBoxBallotsGroup);
+
+    const ballotGeo = new THREE.PlaneGeometry(innerSize * 0.28, innerSize * 0.18);
+    for (let i = 0; i < 8; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.18,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const mesh = new THREE.Mesh(ballotGeo, mat);
+      mesh.position.set(
+        (Math.random() - 0.5) * innerSize * 0.55,
+        (Math.random() - 0.5) * innerSize * 0.55,
+        (Math.random() - 0.5) * innerSize * 0.55
+      );
+      mesh.rotation.set(-Math.PI / 2, 0, (Math.random() - 0.5) * 0.8);
+      ballotBoxBallotsGroup.add(mesh);
+    }
+
+    // Soft spotlight above the ballot box
+    ballotBoxSpotLight = new THREE.SpotLight(0xffffff, 2, 5, Math.PI / 7, 0.35, 1);
+    ballotBoxSpotLight.position.set(group.position.x, group.position.y + 1.2, group.position.z);
+    ballotBoxSpotLight.target = group;
+    ballotBoxSpotLight.castShadow = false;
+    sceneArg.add(ballotBoxSpotLight);
+    sceneArg.add(ballotBoxSpotLight.target);
+
+    // Give group a hittable userData marker
+    group.userData.isBallotBox = true;
+
+    sceneArg.add(group);
+    return group;
+  }
+
+  function setBallotBoxHover(nextHovered) {
+    if (!ballotBoxGroup || ballotBoxHovered === nextHovered) return;
+    ballotBoxHovered = nextHovered;
+
+    gsap.to(ballotBoxGroup.scale, {
+      x: nextHovered ? 1.04 : 1,
+      y: nextHovered ? 1.04 : 1,
+      z: nextHovered ? 1.04 : 1,
+      duration: 0.18,
+      ease: 'power2.out',
+    });
+
+    if (ballotBoxGlassMat) {
+      const base = theme === 'dark' ? 0.18 : 0.06;
+      ballotBoxGlassMat.emissiveIntensity = nextHovered ? base + 0.08 : base;
+    }
+    if (ballotBoxFrameMat) {
+      const base = theme === 'dark' ? 0.32 : 0.22;
+      ballotBoxFrameMat.opacity = nextHovered ? base + 0.08 : base;
+    }
+  }
+
+  function spawnBallotInsideBox(color = 0xffffff) {
+    if (!ballotBoxBallotsGroup) return;
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.11, 0.07),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: theme === 'dark' ? 0.35 : 0.22,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      })
+    );
+    mesh.position.set(
+      (Math.random() - 0.5) * 0.16,
+      -0.12 + Math.random() * 0.14,
+      (Math.random() - 0.5) * 0.16
+    );
+    mesh.rotation.set(-Math.PI / 2, 0, (Math.random() - 0.5) * 0.8);
+    ballotBoxBallotsGroup.add(mesh);
+  }
+
   function createCandidateCard({ id, name, subtitle, color, image, position }) {
     const group = new THREE.Group();
     group.name = 'candidateCard';
@@ -499,6 +675,9 @@ export function initExperience(options = {}) {
       c: new THREE.Vector3(wallX + xOffset, yRow, zCenter - zSpacing),
     };
 
+    candidateWallX = wallX;
+    candidateCenterZ = (positions.a.z + positions.b.z + positions.c.z) / 3;
+
     const defs = [
       {
         id: 'candidate-1',
@@ -569,56 +748,61 @@ export function initExperience(options = {}) {
     voteInFlight = true;
 
     const start = new THREE.Vector3();
-    const end = new THREE.Vector3();
     target.getWorldPosition(start);
-    if (titleText) {
-      titleText.getWorldPosition(end);
-      end.add(new THREE.Vector3(0.02, 0.02, 0.02));
-    } else if (voteTarget) {
-      end.copy(voteTarget);
+    // Spawn slightly above the clicked card (per spec) and a bit off the wall
+    start.y += 0.12;
+    start.x += 0.06;
+
+    const slotWorld = new THREE.Vector3();
+    const insideWorld = new THREE.Vector3();
+    if (ballotBoxGroup) {
+      // Slot target must be derived in world space using localToWorld.
+      const slotLocal = new THREE.Vector3(0, ballotBoxSize / 2 + 0.05, ballotBoxSize * 0.08);
+      slotWorld.copy(slotLocal);
+      ballotBoxGroup.localToWorld(slotWorld);
+
+      const dropLocal = new THREE.Vector3(0, -ballotBoxSize * 0.18, 0);
+      insideWorld.copy(dropLocal);
+      ballotBoxGroup.localToWorld(insideWorld);
     } else {
-      end.copy(start).add(new THREE.Vector3(0.4, 0.25, 0));
+      slotWorld.copy(voteTarget ?? start.clone().add(new THREE.Vector3(0.3, 0.1, 0)));
+      insideWorld.copy(slotWorld).add(new THREE.Vector3(0, -0.22, 0));
     }
-    start.add(new THREE.Vector3(0, 0.06, 0.03));
 
     const color = target.userData._color ?? 0x00ffff;
 
-    const orb = new THREE.Mesh(
-      new THREE.SphereGeometry(0.018, 16, 16),
+    // Ballot plane
+    const ballot = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.10, 0.06),
       new THREE.MeshBasicMaterial({
-        color,
+        color: 0xffffff,
         transparent: true,
-        opacity: 0.9,
-        blending: THREE.AdditiveBlending,
+        opacity: 0.95,
         depthWrite: false,
+        side: THREE.DoubleSide,
       })
     );
-    orb.position.copy(start);
-    scene.add(orb);
-
-    const lineMat = new THREE.LineBasicMaterial({
-      color,
-      transparent: true,
-      opacity: 0.65,
-      blending: THREE.AdditiveBlending,
-    });
-    const lineGeo = new THREE.BufferGeometry().setFromPoints([start, start]);
-    const line = new THREE.Line(lineGeo, lineMat);
-    scene.add(line);
+    ballot.position.copy(start);
+    ballot.rotation.set(0, Math.PI / 2, 0);
+    ballot.renderOrder = 50;
+    scene.add(ballot);
 
     const p = { t: 0 };
+    const lift = start.clone().add(new THREE.Vector3(0, 0.10, 0));
+    const control = lift
+      .clone()
+      .add(slotWorld)
+      .multiplyScalar(0.5)
+      .add(new THREE.Vector3(0.0, 0.18, 0.0));
     const tl = gsap.timeline({
       onComplete: () => {
-        scene.remove(orb);
-        scene.remove(line);
-        orb.geometry.dispose();
-        orb.material.dispose();
-        line.geometry.dispose();
-        line.material.dispose();
+        scene.remove(ballot);
+        ballot.geometry.dispose();
+        ballot.material.dispose();
 
-        // small arrival flash (invisible destination)
-        const flash = new THREE.PointLight(color, 1.2, 0.7);
-        flash.position.copy(end);
+        // flash at the slot
+        const flash = new THREE.PointLight(color, 1.2, 1.0);
+        flash.position.copy(slotWorld);
         scene.add(flash);
         gsap.to(flash, {
           intensity: 0,
@@ -626,6 +810,9 @@ export function initExperience(options = {}) {
           ease: 'power2.out',
           onComplete: () => scene.remove(flash),
         });
+
+        // add one more glowing ballot inside
+        spawnBallotInsideBox(color);
 
         voteInFlight = false;
         onVoteComplete?.(candidateId);
@@ -638,18 +825,43 @@ export function initExperience(options = {}) {
       0.12
     );
 
-    tl.to(p, {
-      t: 1,
-      duration: 0.9,
-      ease: 'power2.inOut',
-      onUpdate: () => {
-        const pos = start.clone().lerp(end, p.t);
-        const arc = Math.sin(p.t * Math.PI) * 0.16;
-        pos.y += arc;
-        orb.position.copy(pos);
-        line.geometry.setFromPoints([start, pos]);
+    // Lift
+    tl.to(ballot.position, { y: lift.y, duration: 0.22, ease: 'power2.out' }, 0);
+    tl.to(ballot.rotation, { z: 0.25, duration: 0.22, ease: 'power2.out' }, 0);
+
+    // Curve to slot (quadratic bezier)
+    tl.to(
+      p,
+      {
+        t: 1,
+        duration: 0.75,
+        ease: 'power2.inOut',
+        onUpdate: () => {
+          const t = p.t;
+          const a = lift.clone().multiplyScalar((1 - t) * (1 - t));
+          const b = control.clone().multiplyScalar(2 * (1 - t) * t);
+          const c = slotWorld.clone().multiplyScalar(t * t);
+          const pos = a.add(b).add(c);
+          ballot.position.copy(pos);
+          ballot.rotation.z = 0.25 + t * 0.35;
+          ballot.rotation.x = t * 0.15;
+        },
       },
-    }, 0);
+      0.18
+    );
+
+    // Insert through slot then drop inside
+    tl.to(
+      ballot.position,
+      { x: slotWorld.x, y: slotWorld.y - 0.05, z: slotWorld.z, duration: 0.18, ease: 'power2.in' },
+      0.95
+    );
+    tl.to(
+      ballot.position,
+      { x: insideWorld.x, y: insideWorld.y, z: insideWorld.z, duration: 0.28, ease: 'power2.in' },
+      1.13
+    );
+    tl.to(ballot.material, { opacity: 0, duration: 0.18, ease: 'power2.out' }, 1.20);
 
     return new Promise((resolve) => tl.eventCallback('onComplete', resolve));
   }
@@ -741,6 +953,8 @@ export function initExperience(options = {}) {
       document.body.classList.remove('light-theme');
       document.body.classList.add('dark-theme');
       applyCardTheme(true);
+      if (ballotBoxGlassMat) ballotBoxGlassMat.emissiveIntensity = 0.18;
+      if (ballotBoxFrameMat) ballotBoxFrameMat.opacity = 0.32;
 
       // main lights
       gsap.to(roomLight.color, {
@@ -775,6 +989,8 @@ export function initExperience(options = {}) {
       document.body.classList.remove('dark-theme');
       document.body.classList.add('light-theme');
       applyCardTheme(false);
+      if (ballotBoxGlassMat) ballotBoxGlassMat.emissiveIntensity = 0.06;
+      if (ballotBoxFrameMat) ballotBoxFrameMat.opacity = 0.22;
 
       // main light
       gsap.to(roomLight.color, {
@@ -1005,12 +1221,19 @@ export function initExperience(options = {}) {
 
     if (candidateCards.length === 0) {
       setHoveredCandidate(null);
-      return;
+    } else {
+      const intersects = raycaster.intersectObjects(candidateCards, true);
+      const id = intersects.length ? getCandidateIdFromObject(intersects[0].object) : null;
+      setHoveredCandidate(id);
     }
 
-    const intersects = raycaster.intersectObjects(candidateCards, true);
-    const id = intersects.length ? getCandidateIdFromObject(intersects[0].object) : null;
-    setHoveredCandidate(id);
+    // ballot box hover
+    if (ballotBoxGroup) {
+      const hit = raycaster.intersectObject(ballotBoxGroup, true);
+      setBallotBoxHover(hit.length > 0);
+    } else {
+      setBallotBoxHover(false);
+    }
   };
 
   const onWindowClick = (e) => {
@@ -1279,6 +1502,10 @@ export function initExperience(options = {}) {
       scene.add(room.scene);
       animate();
 
+      // Compute floor Y from the loaded room
+      const roomBounds = new THREE.Box3().setFromObject(room.scene);
+      roomFloorY = roomBounds.min.y;
+
       // add animation
       mixer = new THREE.AnimationMixer(room.scene);
       const clips = room.animations;
@@ -1300,6 +1527,8 @@ export function initExperience(options = {}) {
 
       hideDeskAndClutter(room.scene, anchor);
       createCandidateCards(anchor);
+      // Add ballot box in front of cards (non-breaking)
+      ballotBoxGroup = createBallotBox(scene);
 
       // Keep these features available if needed
       // projectsMenuInitAndListener();
@@ -1374,6 +1603,27 @@ export function initExperience(options = {}) {
     });
     candidateCards = [];
     voteTarget = null;
+
+    if (ballotBoxGroup) {
+      scene.remove(ballotBoxGroup);
+      ballotBoxGroup.traverse?.((obj) => {
+        if (obj.geometry?.dispose) obj.geometry.dispose();
+        const mat = obj.material;
+        if (Array.isArray(mat)) mat.forEach((m) => m?.dispose?.());
+        else mat?.dispose?.();
+      });
+      ballotBoxGroup = null;
+    }
+    if (ballotBoxSpotLight) {
+      scene.remove(ballotBoxSpotLight);
+      ballotBoxSpotLight = null;
+    }
+    ballotBoxGlassMat = null;
+    ballotBoxFrameMat = null;
+    ballotBoxSlotTarget = null;
+    ballotBoxDropTarget = null;
+    ballotBoxBallotsGroup = null;
+    ballotBoxHovered = false;
   };
 
   return { dispose, vote };
